@@ -64,7 +64,7 @@ python plugins/freellmapi/managed.py $homeDir
 
 - The launcher registers a path in `%LOCALAPPDATA%\FreeLLMAPI-Bridge\gateway.json`. Local credentials use Windows DPAPI. Keep the entire data directory private, including the gateway's own SQLite database.
 - The gateway binds to `127.0.0.1:3001`. It can remain running between calls. To stop it, close only the dedicated Node process or sign out of Windows. The next tool call starts it again. To unregister, remove the profile file after stopping the process. The data directory remains yours.
-- The gateway downloads its model catalog on first start. Managed chat is restricted to the anonymous OVH GPT-OSS 120B and 20B routes when the catalog marks them ready. No provider signup or paid key is bundled. These routes have limited capacity and may both be exhausted.
+- The first start downloads the upstream catalog. Managed mode uses an explicit candidate list for anonymous OVH and Kilo service. Availability and rate limits vary.
 - Setting any external gateway variable selects external mode. The bridge never combines a managed credential with a different endpoint.
 
 ## How a question travels
@@ -72,14 +72,29 @@ python plugins/freellmapi/managed.py $homeDir
 | Tool | What you get |
 | --- | --- |
 | `status` | Connection, route availability, default effort and whether a prompt can be sent |
-| `list_models` | Ready model IDs and verified effort levels, with unverified routes listed separately |
-| `ask` | Final answer, requested effort, selected model, route and available token counts |
+| `list_models` | Selectable IDs, effort sources and an optional list of excluded catalog entries |
+| `ask` | Answer, selected model, attempt count, rate-limited routes, effort and usage |
 
-The first two calls do not send a model prompt. For each question the bridge matches provider-qualified ready models against `/api/fallback` and checks parameter support. `max` means the highest advertised effort on the selected route, normally [`high` on the gateway's scale](https://github.com/tashfeenahmed/freellmapi/blob/v0.16.88/server/src/lib/sampling-params.ts). A reported maximum thinking budget is sent with the highest level. The response reports what was requested. Only the provider controls the computation.
+### Free routes and reasoning
 
-Automatic selection favors the highest level, then OVH 120B, then 20B, then gateway order. For external gateways, restrict the configured providers and keys to those you intend to use. A gateway may route to paid providers. The name FreeLLMAPI does not guarantee free usage.
+The managed pool has 13 candidates. A route must be enabled and ready on the live gateway. The current number can be smaller. Use `list_models(include_other=true)` to see which additional entries are available to the gateway but excluded from this bridge's managed pool.
 
-**If a route is missing**, check the catalog, the dashboard session and the available quota. An explicit model or effort must match. The bridge rejects unverified routes, mismatched provider headers and empty answers. It does not automatically resubmit failed prompts. An upstream gateway may perform its own retries.
+| Provider | Models | How max is selected |
+| --- | --- | --- |
+| OVH | Qwen3.8-27B | Native `xhigh` default. Omit the field because the [gateway normalizes xhigh to high](https://github.com/tashfeenahmed/freellmapi/blob/v0.16.88/server/src/lib/sampling-params.ts). |
+| OVH | GPT-OSS 120B and 20B | Highest dashboard level, normally `high` |
+| OVH | DeepSeek V4.1 Flash 1017, Qwen3.5 397B and 9B, Qwen3.6 27B and 35B, Nemotron3 Nano 30B, Gemma 4 26B | Request `high` on tested routes |
+| Kilo | NVIDIA Nemotron 3.5 Super VL, Lightning, and 3 Nano Omni 30B Reasoning | Request `high` on exact `:free` model IDs |
+
+When available, dashboard effort metadata takes precedence. `selected_effort` shows the chosen level. `requested_effort` shows the parameter sent. A null value with `provider_default` means the provider selects its native maximum. A `gateway_request` confirms only that the bridge requests the highest wire setting. A successful response or token count cannot prove the provider honored an effort setting.
+
+### Rate limits
+
+The default managed route is automatic. A 429 refreshes the catalog and prefers a different provider. The bridge sends at most four requests, each to a different route. It skips exhausted entries, preserves explicit effort choices and reports which models returned 429. A timeout, authentication failure, route mismatch or any other HTTP status stops the sequence.
+
+- Set `allow_fallback=false` to prevent the bridge sending a question on to another model.
+- A named model or an external gateway disables switching by default. Set `allow_fallback=true` to opt in. External gateways can have paid providers. Restrict their keys and models before enabling fallback.
+- Automatic switching can send the same text to both OVH and Kilo. Upstream gateways may implement their own retry policies.
 
 ## Privacy and tests
 
@@ -93,9 +108,9 @@ The tests run a loopback HTTP fixture and real stdio subprocesses with synthetic
 
 ## 中文
 
-在 Codex 里选 **@FreeLLMAPI**，可以直接问问题，也可以先说“列出当前可用模型和推理档位”。默认用 `max`，按所选模型声明的能力请求最高档，通常是 `high`。指定模型时请使用列表中的完整 ID。每次请求独立选档，下一次仍默认最高档。
+在 Codex 里选 **@FreeLLMAPI**。默认使用最高推理档。Qwen3.8 使用原生 `xhigh`，其他模型按元数据或网关最高档 `high` 发送。服务商实际采用的计算量无法单凭返回结果核实。
 
-已有网关可按[快速安装](#quick-start)配置。没有网关可以使用[本机托管方案](#managed-gateway)，首次调用时在后台启动，只走两条免密 OVH 线路。显示 `exhausted` 表示上游额度暂不可用，恢复后会自动重新列入。插件不会为了拿到回答擅自降低推理档位或重发问题。自建网关的费用取决于你接入的服务商。
+已有网关可按[快速安装](#quick-start)配置。没有网关可用[本机托管方案](#managed-gateway)。托管候选池有 13 条，实际可用数量取决于实时额度。自动模式遇到 429 会优先换供应商，同一问题可能发往 OVH 和 Kilo，最多尝试 4 个不同模型。点名模型或使用外部网关时，默认不切换。
 
 ---
 

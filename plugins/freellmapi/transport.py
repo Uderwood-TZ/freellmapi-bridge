@@ -40,7 +40,7 @@ class Client:
         self.pid, self.owner = pid, owner
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
-    def call(self, path, token=None, data=None):
+    def call(self, path, token=None, data=None, timeout=12):
         if self.owner and self.owner() != self.pid:
             raise ApiError("PORT_CHANGED", "The local gateway changed. Try again.")
         headers = {"Accept": "application/json", "Cache-Control": "no-store", "X-FreeLLM-Cache": "off"}
@@ -54,7 +54,7 @@ class Client:
             body = json.dumps(data).encode()
         request = urllib.request.Request(self.root + path, headers=headers, data=body)
         try:
-            with self.opener.open(request, timeout=100 if path.endswith("completions") else 12) as resp:
+            with self.opener.open(request, timeout=timeout) as resp:
                 raw = resp.read(LIMIT + 1)
                 if len(raw) > LIMIT:
                     raise ValueError

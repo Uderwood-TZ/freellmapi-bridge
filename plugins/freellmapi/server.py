@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import managed
 from transport import ApiError, Client, DEFAULT_URL
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 OUTPUT_LOCK = threading.Lock()
 REQUEST = threading.local()
 
@@ -21,6 +21,26 @@ def check_cancelled():
         raise ApiError("CANCELLED", "Cancelled before sending the prompt.")
 EFFORTS = ("none", "low", "medium", "high")
 PREFERRED = ("ovh:gpt-oss-120b", "ovh:gpt-oss-20b")
+# The stock dashboard publishes sliders for only some models. These exact
+# keyless routes also accept the gateway's highest wire value. Their providers
+# may interpret it differently, so never claim a verified backend effort.
+GATEWAY_HIGH = (
+    "kilo:nvidia/nemotron-3.5-super-vl:free",
+    "ovh:DeepSeek-V4.1-Flash-1017",
+    "kilo:nvidia/nemotron-3.5-lightning:free",
+    "ovh:Qwen3.5-397B-A17B",
+    "ovh:Qwen3.6-27B",
+    "ovh:qwen3.6-35b-a3b",
+    "ovh:nemotron3-nano-30b",
+    "ovh:Qwen3.5-9B",
+    "kilo:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "ovh:gemma-4-26b-a4b",
+)
+# FreeLLMAPI v0.16.88 maps xhigh to high. This provider explicitly rejects
+# high and selects xhigh when the parameter is omitted.
+NATIVE_MAX = {"ovh:Qwen3.8-27B": "xhigh"}
+POOL = PREFERRED + GATEWAY_HIGH + tuple(NATIVE_MAX)
+MAX_ATTEMPTS = 4
 MODELS = "/v1/models?execution_status=ready&provider_qualified=true"
 
 
@@ -47,7 +67,7 @@ def eligible(c, live, rows):
             continue
         name = platform + ":" + model
         meta = live.get(name)
-        if not meta or (c.pid and name not in PREFERRED):
+        if not meta or (c.pid and (name not in POOL or row.get("source") != "catalog")):
             continue
         if (row.get("enabled") is not True or not row.get("keyCount") or row.get("retiredUpstream")
                 or row.get("source") == "custom" or row.get("effectiveModelId") not in (None, model)
@@ -63,12 +83,18 @@ def eligible(c, live, rows):
         if platform == "openrouter" and not model.endswith(":free"):
             continue
         declared = capability.get("efforts")
-        if not isinstance(declared, list):
+        source = "dashboard"
+        if isinstance(declared, list):
+            levels = [e for e in EFFORTS if e in declared]
+        elif c.pid and row.get("source") == "catalog" and name in GATEWAY_HIGH:
+            levels, source = ["high"], "gateway_request"
+        elif c.pid and row.get("source") == "catalog" and name in NATIVE_MAX:
+            levels, source = [NATIVE_MAX[name]], "provider_default"
+        else:
             continue
-        levels = [e for e in EFFORTS if e in declared]
         if not levels or levels[-1] == "none":
             continue
-        item = {"model": name, "efforts": levels, "highest": levels[-1]}
+        item = {"model": name, "efforts": levels, "highest": levels[-1], "effort_source": source}
         budget = (capability.get("thinkingBudget") or {}).get("max")
         if type(budget) is int and budget > 0:
             item["thinking_budget_max"] = budget
@@ -76,8 +102,9 @@ def eligible(c, live, rows):
             continue
         result[name] = item
     return sorted(result.values(), key=lambda r: (
-        -EFFORTS.index(r["highest"]),
-        PREFERRED.index(r["model"]) if r["model"] in PREFERRED else len(PREFERRED)))
+        -(EFFORTS + ("xhigh",)).index(r["highest"]),
+        r["effort_source"] == "gateway_request",
+        POOL.index(r["model"]) if r["model"] in POOL else len(POOL)))
 
 
 def catalog(c):
@@ -87,58 +114,98 @@ def catalog(c):
         models = c.call(MODELS, c.key)[0]["data"]
         live = {m["id"]: m for m in models if m.get("available") is True
                 and m.get("execution_status") == "ready" and ":" in m.get("id", "")}
-        states = {}
+        states, excluded = {}, []
         if c.pid:
-            live = {name: m for name, m in live.items() if name in PREFERRED}
-            if len(live) != len(PREFERRED):
+            excluded = sorted(name for name in live if name not in POOL and
+                              name.startswith(("ovh:", "kilo:", "aihorde:")))
+            live = {name: m for name, m in live.items() if name in POOL}
+            if len(live) != len(POOL):
                 all_rows = c.call("/v1/models?provider_qualified=true", c.key)[0]["data"]
                 states = {m["id"]: m.get("execution_status") for m in all_rows
-                          if m.get("id") in PREFERRED and m["id"] not in live}
+                          if m.get("id") in POOL and m["id"] not in live}
         if live or states or time.monotonic() >= deadline:
             break
         time.sleep(1.5)
     rows = c.call("/api/fallback", c.session)[0] if c.session else []
     choices = eligible(c, live, rows)
-    return live, choices, states
+    return live, choices, states, excluded
 
 
 def status():
     c = connect()
-    live, choices, states = catalog(c)
+    live, choices, states, excluded = catalog(c)
     return {"connected": True, "mode": "managed" if c.pid else "external",
-            "ready_routes": len(live), "unavailable": states, "dashboard": bool(c.session),
+            "ready_routes": len(live), "eligible_routes": len(choices),
+            "other_ready_count": len(excluded), "auto_failover": bool(c.pid), "unavailable": states, "dashboard": bool(c.session),
             "default_effort": "max", "default_route": choices[0] if choices else None,
             "can_ask": bool(choices), "version": VERSION}
 
 
-def list_models():
+def list_models(include_other=False):
     c = connect()
-    live, choices, states = catalog(c)
-    return {"models": choices, "unavailable": states, "ready_without_verified_effort": sorted(
+    live, choices, states, excluded = catalog(c)
+    return {"models": choices, "other_ready_count": len(excluded),
+            "other_ready_not_selectable": excluded if include_other is True else [], "unavailable": states, "ready_without_verified_effort": sorted(
         set(live) - {r["model"] for r in choices}),
         "dashboard": bool(c.session), "default_effort": "max"}
 
 
-def ask(prompt, model="auto", effort="max", max_output_tokens=None):
+def ask(prompt, model="auto", effort="max", max_output_tokens=None, allow_fallback=None):
     if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 100000
-            or not isinstance(model, str) or effort not in ("max", *EFFORTS)
+            or not isinstance(model, str) or effort not in ("max", "xhigh", *EFFORTS)
             or (max_output_tokens is not None and (type(max_output_tokens) is not int
                                                     or not 1 <= max_output_tokens <= 131072))):
         raise ApiError("INVALID_ARGUMENTS", "Check prompt, model, effort and token limit.")
     c = connect()
     if not c.session:
         raise ApiError("NO_METADATA", "Set FREELLMAPI_DASHBOARD_TOKEN locally to check model capabilities.")
-    _, choices, states = catalog(c)
-    row = next((r for r in choices if (model == "auto" or model == r["model"])
-                and (effort == "max" or effort in r["efforts"])), None)
-    if row is None:
-        if states.get(model) == "exhausted" or (model == "auto" and not choices and "exhausted" in states.values()):
-            raise ApiError("RATE_LIMIT", "Provider quota exhausted. Wait for the gateway to report ready. No prompt sent.")
-        raise ApiError("NO_ROUTE", "No ready route with the requested reasoning support. Try list_models.")
+    if allow_fallback is not None and type(allow_fallback) is not bool:
+        raise ApiError("INVALID_ARGUMENTS", "allow_fallback must be a boolean.")
+    switch = (model == "auto" and bool(c.pid)) if allow_fallback is None else allow_fallback
+    limited = []
+    deadline = time.monotonic() + 145
+    while True:
+        _, choices, states, _ = catalog(c)
+        available = [r for r in choices if r["model"] not in limited
+                     and (effort == "max" or effort in r["efforts"])]
+        row = next((r for r in available if r["model"] == model), None)
+        if row is None and (model == "auto" or (switch and (limited or states.get(model) == "exhausted"))):
+            if limited:
+                # Prefer another provider after a rejection. The fresh catalog
+                # excludes any routes the gateway has put in cooldown.
+                previous = limited[-1].split(":", 1)[0]
+                available.sort(key=lambda r: r["model"].split(":", 1)[0] == previous)
+            row = next(iter(available), None)
+        if not row:
+            if limited or states.get(model) == "exhausted" or (
+                    model == "auto" and not choices and "exhausted" in states.values()):
+                raise ApiError("RATE_LIMIT", "No remaining ready route. Check status before sending again.")
+            raise ApiError("NO_ROUTE", "No ready route with the requested effort. Try list_models.")
+        check_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining < 3:
+            raise ApiError("DEADLINE", "No time left for another attempt.")
+        try:
+            result = send(c, row, prompt, effort, max_output_tokens, min(100, remaining))
+        except ApiError as error:
+            if error.code != "HTTP_429":
+                raise
+            limited.append(row["model"])
+            if not switch or len(limited) >= MAX_ATTEMPTS:
+                raise ApiError("RATE_LIMIT", "Rate limited. No further attempts. Check status for availability.")
+            continue
+        result["rate_limited_routes"] = limited
+        result["attempts"] = len(limited) + 1
+        return result
+
+
+def send(c, row, prompt, effort, max_output_tokens, timeout):
     selected = row["model"]
     level = row["highest"] if effort == "max" else effort
     payload = {"model": selected, "messages": [{"role": "user", "content": prompt}],
-               "stream": False, "reasoning_effort": level}
+               "stream": False}
+    if row["effort_source"] != "provider_default":
+        payload["reasoning_effort"] = level
     if level == row["highest"] and "thinking_budget_max" in row:
         payload["reasoning"] = {"max_tokens": row["thinking_budget_max"]}
     if max_output_tokens is not None:
@@ -146,7 +213,7 @@ def ask(prompt, model="auto", effort="max", max_output_tokens=None):
             raise ApiError("TOKEN_LIMIT", "Output limit must exceed the reasoning budget.")
         payload["max_tokens"] = max_output_tokens
     check_cancelled()
-    obj, headers = c.call("/v1/chat/completions", c.key, payload)
+    obj, headers = c.call("/v1/chat/completions", c.key, payload, timeout=timeout)
     route = headers.get("X-Routed-Via")
     if (route != selected.replace(":", "/", 1)
             or headers.get("X-Fallback-Attempts", "0") not in ("", "0")
@@ -166,7 +233,9 @@ def ask(prompt, model="auto", effort="max", max_output_tokens=None):
     for secret in (c.key, c.session):
         if secret:
             answer = answer.replace(secret, "[redacted]")
-    return {"answer": answer, "model": selected, "route": route, "requested_effort": level,
+    return {"answer": answer, "model": selected, "route": route,
+            "requested_effort": payload.get("reasoning_effort"), "selected_effort": level,
+            "effort_source": row["effort_source"],
             "requested_budget": payload.get("reasoning", {}).get("max_tokens"), "usage": tokens,
             "truncated": first.get("finish_reason") == "length"}
 
@@ -182,11 +251,15 @@ def tool(name, description, properties=None, required=()):
 
 TOOLS = [
     tool("status", "Check FreeLLMAPI and resolve the default route. No inference."),
-    tool("list_models", "Live provider-qualified models and verified effort options. No inference."),
-    tool("ask", "Send one explicit prompt. Omit effort for the highest supported level.",
+    tool("list_models", "Show selectable models and how each effort is chosen. No inference.",
+         {"include_other": {"type": "boolean", "default": False,
+                            "description": "Also list excluded managed routes for diagnostics only."}}),
+    tool("ask", "Ask at max by default. Managed auto requests can switch models after HTTP 429.",
          {"prompt": {"type": "string", "minLength": 1, "maxLength": 100000},
           "model": {"type": "string", "default": "auto", "description": "auto or exact list_models ID"},
-          "effort": {"type": "string", "enum": ["max", *EFFORTS], "default": "max"},
+          "effort": {"type": "string", "enum": ["max", "xhigh", *EFFORTS], "default": "max"},
+          "allow_fallback": {"type": "boolean",
+                             "description": "Retry on 429 using other eligible routes. Defaults on only for managed auto. A named model is pinned unless true."},
           "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 131072}},
          ("prompt",))
 ]

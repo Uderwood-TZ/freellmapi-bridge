@@ -70,6 +70,10 @@ class MockRouter(BaseHTTPRequestHandler):
             return
 
         router = self.server
+        status = getattr(router, "rejections", {}).get(body["model"])
+        if status:
+            self.reply({"error": {"message": "rejected"}}, status)
+            return
         if router.barrier:
             # A sequential implementation cannot pass by recycling two responses.
             try:
@@ -95,7 +99,7 @@ class MockRouter(BaseHTTPRequestHandler):
                 }],
                 "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
             },
-            route=router.override_route or "ovh/" + model,
+            route=router.override_route or body["model"].replace(":", "/", 1),
         )
 
 
@@ -170,6 +174,93 @@ class BridgeTests(unittest.TestCase):
 
     def posts(self):
         return [body for verb, _, _, body in self.router.calls if verb == "POST"]
+
+    def managed(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(SERVER.parent))
+        try:
+            import server
+        finally:
+            sys.path.pop(0)
+        c = server.Client("http://127.0.0.1:" + str(self.router.server_port),
+                          self.router.api_key, self.router.session, pid=123)
+        replacement = patch.object(server, "connect", return_value=c)
+        replacement.start()
+        self.addCleanup(replacement.stop)
+        return server
+
+    def add_route(self, name):
+        provider, model = name.split(":", 1)
+        self.router.models.append(dict(self.router.models[0], id=name, owned_by=provider))
+        row = dict(self.router.rows[0], platform=provider, modelId=model)
+        row.pop("reasoning")
+        self.router.rows.append(row)
+
+    def test_429_refresh_and_switch_to_free_provider(self):
+        bridge = self.managed()
+        alt = bridge.GATEWAY_HIGH[0]
+        self.add_route(alt)
+        self.router.rejections = {LARGE: 429}
+        reply = bridge.ask("hello")
+        self.assertEqual(reply["rate_limited_routes"], [LARGE])
+        self.assertEqual(reply["attempts"], 2)
+        self.assertEqual(reply["model"], alt)
+        self.assertEqual(reply["effort_source"], "gateway_request")
+        self.assertEqual([(p["model"], p["reasoning_effort"]) for p in self.posts()],
+                         [(LARGE, "high"), (alt, "high")])
+        self.assertEqual(sum(path == "/api/fallback" for _, path, _, _ in self.router.calls), 2)
+
+    def test_explicit_route_and_no_fallback(self):
+        bridge = self.managed()
+        self.router.rejections = {LARGE: 429}
+        with self.assertRaises(bridge.ApiError):
+            bridge.ask("pinned", model=LARGE)
+        with self.assertRaises(bridge.ApiError):
+            bridge.ask("stay", allow_fallback=False)
+        self.assertEqual(len(self.posts()), 2)
+        reply = bridge.ask("switch", model=LARGE, effort="low", allow_fallback=True)
+        self.assertEqual(reply["model"], SMALL)
+        self.assertEqual(reply["requested_effort"], "low")
+
+    def test_auth_and_ambiguous_errors_are_not_retried(self):
+        bridge = self.managed()
+        for status in (400, 401, 403, 404, 500, 502, 504):
+            self.router.rejections = {LARGE: status}
+            with self.assertRaises(bridge.ApiError):
+                bridge.ask("no replay")
+        self.assertEqual([r["model"] for r in self.posts()], [LARGE] * 7)
+
+    def test_external_gateway_does_not_switch_by_default(self):
+        self.router.rejections = {LARGE: 429}
+        self.call("ask", {"prompt": "keep route"}, error=True)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_all_limited_stop_at_four_distinct_models(self):
+        bridge = self.managed()
+        for model in bridge.GATEWAY_HIGH:
+            self.add_route(model)
+        self.router.rejections = dict.fromkeys(bridge.POOL, 429)
+        with self.assertRaises(bridge.ApiError) as error:
+            bridge.ask("limited")
+        self.assertEqual(error.exception.code, "RATE_LIMIT")
+        self.assertEqual(len(self.posts()), 4)
+        self.assertEqual(len({p["model"] for p in self.posts()}), 4)
+
+    def test_native_xhigh_and_diagnostic_only_routes(self):
+        bridge = self.managed()
+        self.add_route("ovh:Qwen3.8-27B")
+        self.add_route("kilo:test/not-free")
+        self.add_route("aihorde:community")
+        result = bridge.list_models(include_other=True)
+        self.assertCountEqual(result["other_ready_not_selectable"],
+                              ["kilo:test/not-free", "aihorde:community"])
+        out = bridge.ask("native", model="ovh:Qwen3.8-27B")
+        self.assertIsNone(out["requested_effort"])
+        self.assertEqual(out["selected_effort"], "xhigh")
+        self.assertNotIn("reasoning_effort", self.posts()[0])
+        with self.assertRaises(bridge.ApiError):
+            bridge.ask("reject", model="kilo:test/not-free")
+        self.assertEqual(len(self.posts()), 1)
 
     def test_status_and_live_model_list_do_not_run_inference(self):
         self.call("status")
