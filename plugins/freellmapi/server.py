@@ -11,7 +11,7 @@ import discovery
 import managed
 from transport import ApiError, Client, DEFAULT_URL
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 OUTPUT_LOCK = threading.Lock()
 REQUEST = threading.local()
 

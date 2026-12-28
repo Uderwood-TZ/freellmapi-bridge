@@ -272,6 +272,27 @@ class BridgeTests(unittest.TestCase):
             bridge.ask("reject", model="kilo:test/not-free")
         self.assertEqual(len(self.posts()), 1)
 
+    def test_http_failures_close_both_response_streams(self):
+        import io
+        from urllib.error import HTTPError
+        from unittest.mock import patch
+
+        bridge = self.managed()
+        for public in (True, False):
+            stream = io.BytesIO(b"private error")
+            error = HTTPError("https://example.invalid/", 429, "limited", {}, stream)
+            if public:
+                with patch.object(bridge.discovery.urllib.request, "build_opener") as build:
+                    build.return_value.open.side_effect = error
+                    with self.assertRaises(HTTPError):
+                        bridge.discovery.fetch("kilo")
+            else:
+                client = bridge.connect()
+                with patch.object(client.opener, "open", side_effect=error):
+                    with self.assertRaises(bridge.ApiError):
+                        client.call("/v1/models", client.key)
+            self.assertTrue(stream.closed)
+
     def test_live_arrival_and_disappearance(self):
         bridge = self.managed()
         name = "kilo:future/newest:free"

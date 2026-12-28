@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 import json
 import re
+import urllib.error
 import urllib.request
 
 from transport import NoRedirect, LIMIT
@@ -70,8 +71,12 @@ def parse(platform, rows):
 
 def fetch(platform):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(URLS[platform], timeout=6) as response:
-        raw = response.read(LIMIT + 1)
+    try:
+        with opener.open(URLS[platform], timeout=6) as response:
+            raw = response.read(LIMIT + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
     if len(raw) > LIMIT:
         raise ValueError("Oversized catalog")
     rows = json.loads(raw)["data"]

@@ -60,6 +60,7 @@ class Client:
                     raise ValueError
                 return json.loads(raw), resp.headers
         except urllib.error.HTTPError as e:
+            e.close()
             if e.code in (401, 403):
                 raise ApiError("AUTH_REQUIRED", "Check the dashboard session." if path.startswith("/api/")
                                else "Check the FreeLLMAPI unified key.")

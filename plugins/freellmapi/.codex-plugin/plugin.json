@@ -1,6 +1,6 @@
 {
   "name": "freellmapi",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Discover live FreeLLMAPI routes, request maximum reasoning and switch on rate limits.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",

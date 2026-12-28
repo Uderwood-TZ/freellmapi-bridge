@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.1
+
+### Close failed HTTP responses immediately
+
+- Fixed a resource warning observed during repeated error and failover tests. The gateway transport now closes each HTTP error response before reporting a sanitized error or moving to the next route.
+- Public catalog requests also close rejected responses. Added a regression test for both failure paths. The live catalog, highest-effort default and four-attempt failover policy introduced in [1.2.0](https://github.com/Uderwood-TZ/freellmapi-bridge/releases/tag/v1.2.0) are unchanged.
+
+### 中文更新
+
+- 修复多次 HTTP 请求被拒绝时连接清理不及时的问题。网关错误和供应商目录错误都会及时关闭响应，再返回脱敏错误或切换线路。
+- 新增两类失败路径的回归测试。1.2.0 的实时模型发现、默认最高档及限流切换行为保持不变。
+
 ## 1.2.0
 
 ### A live free-model catalog
