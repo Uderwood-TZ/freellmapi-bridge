@@ -1,0 +1,262 @@
+"""Exercise the stdio bridge against an in-process FreeLLMAPI stand-in.
+
+Run from the project root with python -m unittest discover -s tests -v.
+No running router, provider account or third-party test packages are needed.
+"""
+
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+
+SERVER = Path(__file__).resolve().parents[1] / "plugins" / "freellmapi" / "server.py"
+LARGE = "ovh:gpt-oss-120b"
+SMALL = "ovh:gpt-oss-20b"
+
+
+class MockRouter(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, status=200, route=None):
+        payload = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        if route:
+            self.send_header("X-Routed-Via", route)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def record(self, body=None):
+        url = urlsplit(self.path)
+        router = self.server
+        dashboard = url.path == "/api/fallback"
+        key = router.session if dashboard else router.api_key
+        authorized = self.headers.get("Authorization") == "Bearer " + key
+        if dashboard:
+            authorized |= self.headers.get("X-Dashboard-Token") == key
+        with router.lock:
+            router.calls.append((self.command, url.path, parse_qs(url.query), body))
+        if not authorized:
+            self.reply({"error": {"message": "Wrong credential for this endpoint"}}, 401)
+            return None
+        return url.path
+
+    def do_GET(self):
+        path = self.record()
+        if path == "/v1/models":
+            self.reply({"object": "list", "data": self.server.models})
+        elif path == "/api/fallback":
+            self.reply(self.server.rows)
+        elif path is not None:
+            self.reply({"error": {"message": "Unexpected endpoint"}}, 404)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        path = self.record(body)
+        if path is None:
+            return
+        if path != "/v1/chat/completions":
+            self.reply({"error": {"message": "Unexpected endpoint"}}, 404)
+            return
+
+        router = self.server
+        if router.barrier:
+            # A sequential implementation cannot pass by recycling two responses.
+            try:
+                router.barrier.wait(timeout=8)
+            except threading.BrokenBarrierError:
+                self.reply({"error": {"message": "Requests did not overlap"}}, 409)
+                return
+        if router.echo_error:
+            self.reply({"error": {"message": router.api_key + " " + router.session}}, 400)
+            return
+
+        model = body["model"].split(":", 1)[-1]
+        prompt = body["messages"][-1]["content"]
+        self.reply(
+            {
+                "id": "chatcmpl-local",
+                "object": "chat.completion",
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "reply " + prompt},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            },
+            route=router.override_route or "ovh/" + model,
+        )
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.router = r = ThreadingHTTPServer(("127.0.0.1", 0), MockRouter)
+        self.addCleanup(r.server_close)
+        r.api_key = secrets.token_hex(32)
+        r.session = secrets.token_hex(32)
+        r.calls = []
+        r.lock = threading.Lock()
+        r.barrier = None
+        r.override_route = None
+        r.echo_error = False
+        r.models, r.rows = [], []
+        for rank, name in enumerate((LARGE, SMALL), 1):
+            model = name.split(":", 1)[1]
+            r.models.append({
+                "id": name, "object": "model", "name": model, "owned_by": "ovh",
+                "available": True, "execution_status": "ready", "platforms": ["ovh"],
+                "supported_parameters": ["max_tokens", "reasoning_effort"],
+            })
+            r.rows.append({
+                "modelDbId": rank, "platform": "ovh", "modelId": model,
+                "displayName": model, "qualifiedModelId": None, "source": "catalog",
+                "enabled": True, "keyCount": 1, "priority": rank,
+                "intelligenceRank": rank,
+                "reasoning": {"efforts": ["low", "medium", "high"]},
+            })
+        worker = threading.Thread(target=r.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(r.shutdown)
+
+    def call(self, name, arguments=None, *, error=False):
+        r = self.router
+        # Do not inherit real keys, proxy settings, or bridge overrides.
+        allowed = {"PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP", "LANG"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+        env.update(
+            PYTHONUTF8="1",
+            NO_PROXY="127.0.0.1,localhost",
+            FREELLMAPI_BASE_URL="http://127.0.0.1:" + str(r.server_port),
+            FREELLMAPI_API_KEY=r.api_key,
+            FREELLMAPI_DASHBOARD_TOKEN=r.session,
+        )
+        frames = [
+            {"id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "local-test", "version": "1"},
+            }},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call",
+             "params": {"name": name, "arguments": arguments or {}}},
+        ]
+        stdin = "".join(json.dumps({"jsonrpc": "2.0", **f}) + "\n" for f in frames)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-u", str(SERVER)], input=stdin, env=env,
+            capture_output=True, encoding="utf-8", timeout=25,
+        )
+        for secret in (r.api_key, r.session):
+            if secret in proc.stdout or secret in proc.stderr:
+                self.fail("A credential was echoed in the child process output")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([reply.get("id") for reply in replies], [1, 2], replies)
+        self.assertIn("result", replies[0])
+        self.assertIn("result", replies[1])
+        result = replies[1]["result"]
+        self.assertIs(result.get("isError"), error, result)
+        return json.loads(result["content"][0]["text"])
+
+    def posts(self):
+        return [body for verb, _, _, body in self.router.calls if verb == "POST"]
+
+    def test_status_and_live_model_list_do_not_run_inference(self):
+        self.call("status")
+        models = self.call("list_models")
+        for name in (LARGE, SMALL):
+            self.assertIn(name.split(":", 1)[1], json.dumps(models))
+        self.assertEqual(self.posts(), [])
+        queries = [q for _, path, q, _ in self.router.calls if path == "/v1/models"]
+        self.assertTrue(queries)
+        self.assertTrue(any(q.get("execution_status") == ["ready"] and
+                            q.get("provider_qualified") == ["true"] for q in queries))
+        self.assertTrue(any(path == "/api/fallback" for _, path, _, _ in self.router.calls))
+
+    def test_two_processes_keep_prompt_model_and_effort_separate(self):
+        self.router.barrier = threading.Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            auto = pool.submit(self.call, "ask", {"prompt": "first"})
+            low = pool.submit(self.call, "ask", {"prompt": "second", "model": SMALL,
+                                                 "effort": "low"})
+            for future, prompt, model, effort in (
+                (auto, "first", LARGE, "high"), (low, "second", SMALL, "low")
+            ):
+                reply = future.result()
+                self.assertEqual(reply["answer"], "reply " + prompt)
+                self.assertIn(reply["model"], (model, model.split(":", 1)[1]))
+                self.assertEqual(reply["requested_effort"], effort)
+        self.assertCountEqual(
+            [(b["messages"][-1]["content"], b["model"], b["reasoning_effort"])
+             for b in self.posts()],
+            [("first", LARGE, "high"), ("second", SMALL, "low")],
+        )
+
+    def test_unknown_or_unsupported_choice_never_posts(self):
+        for args in ({"model": "ovh:unknown"}, {"model": SMALL, "effort": "invalid"},
+                     {"model": LARGE, "effort": "none"}):
+            with self.subTest(args=args):
+                self.call("ask", {"prompt": "reject", **args}, error=True)
+                self.assertEqual(self.posts(), [])
+
+    def test_exhausted_model_is_never_used_or_silently_replaced(self):
+        self.router.models[0]["execution_status"] = "exhausted"
+        self.call("ask", {"prompt": "explicit", "model": LARGE}, error=True)
+        self.assertEqual(self.posts(), [])
+        reply = self.call("ask", {"prompt": "automatic"})
+        self.assertEqual(reply["model"], SMALL)
+        self.assertEqual(self.posts()[0]["reasoning_effort"], "high")
+
+    def test_auto_prefers_highest_supported_level(self):
+        self.router.rows[0]["reasoning"]["efforts"] = ["low", "medium"]
+        self.call("ask", {"prompt": "maximum"})
+        self.assertEqual(self.posts()[0]["model"], SMALL)
+        self.call("ask", {"prompt": "pinned", "model": LARGE})
+        self.assertEqual(self.posts()[1]["reasoning_effort"], "medium")
+
+    def test_budget_and_output_limit(self):
+        self.router.rows[0]["reasoning"]["thinkingBudget"] = {"min": 1, "max": 8192}
+        self.call("ask", {"prompt": "too small", "max_output_tokens": 512}, error=True)
+        self.assertEqual(self.posts(), [])
+        self.call("ask", {"prompt": "maximum", "max_output_tokens": 9000})
+        self.assertEqual(self.posts()[0]["reasoning"]["max_tokens"], 8192)
+
+    def test_redirected_alias_rejected_before_inference(self):
+        self.router.rows[0]["effectiveModelId"] = "other-model"
+        self.call("ask", {"prompt": "do not send", "model": LARGE}, error=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_no_known_efforts_never_posts(self):
+        for row in self.router.rows:
+            row.pop("reasoning")
+        self.call("ask", {"prompt": "reject"}, error=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_missing_supported_parameters_never_posts(self):
+        self.router.models[0].pop("supported_parameters")
+        self.call("ask", {"prompt": "reject", "model": LARGE}, error=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_route_mismatch_rejected_even_when_body_model_matches(self):
+        self.router.override_route = "other/gpt-oss-120b"
+        self.call("ask", {"prompt": "reject", "model": LARGE}, error=True)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_upstream_error_cannot_echo_credentials(self):
+        self.router.echo_error = True
+        self.call("ask", {"prompt": "reject", "model": LARGE}, error=True)
+        self.assertTrue(self.posts())
+
+
+if __name__ == "__main__":
+    unittest.main()

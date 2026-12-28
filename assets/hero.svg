@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="308" viewBox="0 0 1180 308" role="img" aria-labelledby="title desc">
+<title id="title">FreeLLMAPI Bridge for Codex</title>
+<desc id="desc">A live model catalog with high reasoning requested by default.</desc>
+<defs>
+<linearGradient id="paper" x2="1" y2="0.35"><stop stop-color="#f7fbff"/><stop offset=".52" stop-color="#e9f1ff"/><stop offset="1" stop-color="#e5f9f7"/></linearGradient>
+<linearGradient id="ink"><stop stop-color="#225bd4"/><stop offset=".5" stop-color="#6447cb"/><stop offset="1" stop-color="#0a9386"/></linearGradient>
+</defs>
+<rect width="1180" height="308" rx="30" fill="url(#paper)"/>
+<g font-family="Segoe UI,Arial,sans-serif" fill="#142748">
+<text x="58" y="65" fill="#2752a6" font-weight="600" font-size="17" letter-spacing="3">CODEX BRIDGES  /  API</text>
+<text x="53" y="160" font-size="78" font-weight="700" letter-spacing="-4">FreeLLMAPI</text>
+<text x="58" y="218" font-size="27">Ask from Codex. Pick a live route.</text>
+<text x="59" y="259" font-size="21" fill="#466188">Highest supported reasoning by default</text>
+</g>
+<g fill="none" stroke="url(#ink)" stroke-width="3">
+<path d="M 586 96 C 710 -35 813 360 963 122 S 1094 15 1182 90" opacity="0.25"/>
+<path d="M 586 103 C 710 -25 813 346 963 127 S 1094 26 1182 97" opacity="0.29"/>
+<path d="M 586 110 C 710 -15 813 332 963 132 S 1094 37 1182 104" opacity="0.33"/>
+<path d="M 586 117 C 710 -5 813 318 963 137 S 1094 48 1182 111" opacity="0.37"/>
+<path d="M 586 124 C 710 5 813 304 963 142 S 1094 59 1182 118" opacity="0.41"/>
+<path d="M 586 131 C 710 15 813 290 963 147 S 1094 70 1182 125" opacity="0.45"/>
+<path d="M 586 138 C 710 25 813 276 963 152 S 1094 81 1182 132" opacity="0.49"/>
+<path d="M 586 145 C 710 35 813 262 963 157 S 1094 92 1182 139" opacity="0.53"/>
+<path d="M 586 152 C 710 45 813 248 963 162 S 1094 103 1182 146" opacity="0.57"/>
+<path d="M 586 159 C 710 55 813 234 963 167 S 1094 114 1182 153" opacity="0.61"/>
+<path d="M 586 166 C 710 65 813 220 963 172 S 1094 125 1182 160" opacity="0.65"/>
+<path d="M 586 173 C 710 75 813 206 963 177 S 1094 136 1182 167" opacity="0.69"/>
+<path d="M 586 180 C 710 85 813 192 963 182 S 1094 147 1182 174" opacity="0.73"/>
+<path d="M 586 187 C 710 95 813 178 963 187 S 1094 158 1182 181" opacity="0.77"/>
+<path d="M 586 194 C 710 105 813 164 963 192 S 1094 169 1182 188" opacity="0.81"/>
+<path d="M 586 201 C 710 115 813 150 963 197 S 1094 180 1182 195" opacity="0.85"/>
+</g>
+<rect x="787" y="106" width="216" height="90" rx="22" fill="#fff" stroke="#bdd5ef"/>
+<circle cx="821" cy="151" r="7" fill="#16936d"/><text x="843" y="161" fill="#22429a" font-family="monospace" font-weight="600" font-size="28">max</text>
+<path d="M922 151h32m-10-10 10 10-10 10" stroke="#356cd6" stroke-width="3" stroke-linecap="round" fill="none"/>
+</svg>

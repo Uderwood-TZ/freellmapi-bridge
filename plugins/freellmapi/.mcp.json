@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "freellmapi": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/c",
+        "run.cmd"
+      ],
+      "env_vars": [
+        "FREELLMAPI_BASE_URL",
+        "FREELLMAPI_API_KEY",
+        "FREELLMAPI_DASHBOARD_TOKEN"
+      ],
+      "cwd": ".",
+      "startup_timeout_sec": 15,
+      "tool_timeout_sec": 185
+    }
+  }
+}
