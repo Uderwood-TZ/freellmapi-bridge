@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+### A live free-model catalog
+
+- **Removed the fixed 13-route pool.** A managed instance now reads the gateway’s provider-qualified ready routes, enabled anonymous accounts, model capabilities and the public OVH, Kilo and AI Horde catalogs on demand. A provider whose catalog fails to load is reported separately and omitted from that snapshot.
+- **New models can join without a release.** Read-only checks report missing registrations in `pending`. The new `sync_models` tool adds eligible missing routes via the managed gateway’s official API. Automatic chat also checks for additions. An explicitly named new model can be registered individually. Existing rows, disabled models, manual deployments and account settings stay intact.
+- **Free-route checks.** Exclude mixed anonymous and personal key pools. Kilo entries require zero advertised costs and text output. AI Horde requires a live worker. Ignore non-chat services, inactive routes, mismatched identifiers and known specialist models.
+- **Reasoning and privacy.** Keep maximum reasoning as the default. Report the provider ceiling separately from the gateway request. A route without adjustable effort, a free router alias or an AI Horde community worker requires an explicit selection. A 429 can still move managed auto requests to another eligible model, with at most four attempts.
+- **Availability evidence.** A local, read-only lookup of the latest gateway outcome helps distinguish untested routes, recent successes and failures. No prompts, completions, raw errors or credentials are queried for this check. A successful response does not certify answer quality.
+- **Regression coverage.** Exercise changing provider lists, free pricing, active workers, mixed credentials, partial outages, independent requests, community routing, discovery races and effort ceilings using local fixtures.
+
+### 中文更新
+
+- 删除 13 条固定名单。每次查询或提问都重新读取网关和 OVH、Kilo、AI Horde 的目录，按免费条件、在线状态和网关限流情况筛选。
+- 新增 `sync_models`，可补登记托管网关缺少的新线路。自动模式会检查新增项，点名新模型时可以按需登记。不会修改已有条目，也不会写入外部网关。
+- 分开显示自动可选、仅可点名、待登记和暂不可用的模型。列出最近一次网关调用结果，方便区分目录可见和实际成功。
+- 保留最高档默认值和 429 自动切换。服务商最高档与网关可传参数分开显示。社区节点、自由路由别名及不能调档的模型不参与自动切换。
+
 ## 1.1.0
 
 ### More free routes and automatic recovery from rate limits

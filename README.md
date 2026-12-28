@@ -64,7 +64,7 @@ python plugins/freellmapi/managed.py $homeDir
 
 - The launcher registers a path in `%LOCALAPPDATA%\FreeLLMAPI-Bridge\gateway.json`. Local credentials use Windows DPAPI. Keep the entire data directory private, including the gateway's own SQLite database.
 - The gateway binds to `127.0.0.1:3001`. It can remain running between calls. To stop it, close only the dedicated Node process or sign out of Windows. The next tool call starts it again. To unregister, remove the profile file after stopping the process. The data directory remains yours.
-- The first start downloads the upstream catalog. Managed mode uses an explicit candidate list for anonymous OVH and Kilo service. Availability and rate limits vary.
+- The gateway downloads its initial catalog on first use. The bridge refreshes public availability and free pricing for managed providers on demand.
 - Setting any external gateway variable selects external mode. The bridge never combines a managed credential with a different endpoint.
 
 ## How a question travels
@@ -73,20 +73,28 @@ python plugins/freellmapi/managed.py $homeDir
 | --- | --- |
 | `status` | Connection, route availability, default effort and whether a prompt can be sent |
 | `list_models` | Selectable IDs, effort sources and an optional list of excluded catalog entries |
+| `sync_models` | Register missing free routes on the dedicated gateway without sending a question |
 | `ask` | Answer, selected model, attempt count, rate-limited routes, effort and usage |
 
-### Free routes and reasoning
+### Live free routes and reasoning
 
-The managed pool has 13 candidates. A route must be enabled and ready on the live gateway. The current number can be smaller. Use `list_models(include_other=true)` to see which additional entries are available to the gateway but excluded from this bridge's managed pool.
+The managed bridge checks its own gateway and three public catalogs whenever you ask or inspect models. No model IDs are frozen into the candidate list. A model may appear, enter cooldown or disappear between requests.
 
-| Provider | Models | How max is selected |
-| --- | --- | --- |
-| OVH | Qwen3.8-27B | Native `xhigh` default. Omit the field because the [gateway normalizes xhigh to high](https://github.com/tashfeenahmed/freellmapi/blob/v0.16.88/server/src/lib/sampling-params.ts). |
-| OVH | GPT-OSS 120B and 20B | Highest dashboard level, normally `high` |
-| OVH | DeepSeek V4.1 Flash 1017, Qwen3.5 397B and 9B, Qwen3.6 27B and 35B, Nemotron3 Nano 30B, Gemma 4 26B | Request `high` on tested routes |
-| Kilo | NVIDIA Nemotron 3.5 Super VL, Lightning, and 3 Nano Omni 30B Reasoning | Request `high` on exact `:free` model IDs |
+| Public catalog | Managed selection policy |
+| --- | --- |
+| [OVH](https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models) | Anonymous text generation routes. Skip specialist endpoints and models without output capacity. |
+| [Kilo](https://api.kilo.ai/api/gateway/models) | Text output and zero prices across advertised price fields, including explicit zero input and output prices. |
+| [AI Horde](https://oai.aihorde.net/v1/models) | At least one active community worker. Select an exact ID to send a prompt to a third-party worker. |
 
-When available, dashboard effort metadata takes precedence. `selected_effort` shows the chosen level. `requested_effort` shows the parameter sent. A null value with `provider_default` means the provider selects its native maximum. A `gateway_request` confirms only that the bridge requests the highest wire setting. A successful response or token count cannot prove the provider honored an effort setting.
+The bridge checks for an enabled anonymous account at each provider and rejects mixed credential pools. It never creates a provider account. A failed public lookup excludes that provider from the current snapshot. Existing external gateways keep their own models and credentials.
+
+**Discover new models.** `list_models` reports `pending` IDs found outside the local gateway. Run `sync_models` to register up to 64 missing entries per batch. Automatic managed questions also check for new entries. A named question can register its target. The bridge only adds built-in provider models, never an arbitrary endpoint. Models that disappear from public catalogs leave the selectable list. Their local records remain intact.
+
+**Check evidence.** Each selectable route shows whether it can be chosen automatically and, when available, the latest outcome recorded by this gateway in the last 24 hours. This query reads status metadata from the local database. It does not read prompts or answer text. Recent authentication failures, unavailable models and timeouts can put routes on a temporary hold. A recent response alone says nothing about its quality.
+
+**Keep maximum effort.** Automatic selection favors the highest available setting. OVH Qwen3.8 uses its declared native `xhigh` default by omitting the wire parameter. Elsewhere the bridge uses model-specific controls or requests the gateway’s highest compatible level. [FreeLLMAPI 0.16.88](https://github.com/tashfeenahmed/freellmapi/blob/v0.16.88/server/src/lib/sampling-params.ts) normalizes explicit `max` and `xhigh` to `high`. The provider may advertise a higher ceiling than the gateway can forward. Compare `provider_max`, `selected_effort`, `requested_effort` and `effort_source`. Providers control the actual computation.
+
+Community workers, free router aliases and models without a controllable reasoning level require an explicit selection. They stay out of automatic routing and failover.
 
 ### Rate limits
 
@@ -98,7 +106,7 @@ The default managed route is automatic. A 429 refreshes the catalog and prefers 
 
 ## Privacy and tests
 
-Only the question supplied to `ask` goes to the gateway and its chosen provider. The gateway may log requests and usage. No built-in tool reads your workspace, controls the desktop or changes Codex model settings. The launcher runs a separate upstream application with its own network and storage behavior.
+The public catalog requests carry no gateway credentials or prompts. The text supplied to `ask` goes to the gateway and the selected providers. AI Horde community workers can see questions sent to them. The gateway may log requests and usage. No built-in tool reads your workspace, controls the desktop or changes Codex model settings. The launcher runs a separate upstream application with its own network and storage behavior.
 
 ```powershell
 python -m unittest discover -s tests -v
@@ -110,7 +118,7 @@ The tests run a loopback HTTP fixture and real stdio subprocesses with synthetic
 
 在 Codex 里选 **@FreeLLMAPI**。默认使用最高推理档。Qwen3.8 使用原生 `xhigh`，其他模型按元数据或网关最高档 `high` 发送。服务商实际采用的计算量无法单凭返回结果核实。
 
-已有网关可按[快速安装](#quick-start)配置。没有网关可用[本机托管方案](#managed-gateway)。托管候选池有 13 条，实际可用数量取决于实时额度。自动模式遇到 429 会优先换供应商，同一问题可能发往 OVH 和 Kilo，最多尝试 4 个不同模型。点名模型或使用外部网关时，默认不切换。
+已有网关可按[快速安装](#quick-start)配置。没有网关可用[本机托管方案](#managed-gateway)。每次查看或提问都会重查 OVH、Kilo 和 AI Horde 的目录。用 `sync_models` 登记新增线路。社区节点、自由路由别名和不能调档的模型只在点名时使用。自动模式遇到 429 会优先换供应商，同一问题可能发往 OVH 和 Kilo，最多尝试 4 个不同模型。点名模型或使用外部网关时，默认不切换。
 
 ---
 

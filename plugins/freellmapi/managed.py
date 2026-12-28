@@ -172,6 +172,7 @@ def connect(cfg):
             return state["pid"] if identity(listener()) == state["owner"] else -1
 
         c = Client(DEFAULT_URL, state.get("key"), state.get("session"), state["pid"], owner)
+        c.database = data / "gateway.sqlite"
         if c.session and c.key:
             try:
                 current = c.call("/api/settings/api-key", c.session)[0]["apiKey"]

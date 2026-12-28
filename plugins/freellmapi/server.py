@@ -7,10 +7,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import discovery
 import managed
 from transport import ApiError, Client, DEFAULT_URL
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 OUTPUT_LOCK = threading.Lock()
 REQUEST = threading.local()
 
@@ -20,26 +21,6 @@ def check_cancelled():
     if event and event.is_set():
         raise ApiError("CANCELLED", "Cancelled before sending the prompt.")
 EFFORTS = ("none", "low", "medium", "high")
-PREFERRED = ("ovh:gpt-oss-120b", "ovh:gpt-oss-20b")
-# The stock dashboard publishes sliders for only some models. These exact
-# keyless routes also accept the gateway's highest wire value. Their providers
-# may interpret it differently, so never claim a verified backend effort.
-GATEWAY_HIGH = (
-    "kilo:nvidia/nemotron-3.5-super-vl:free",
-    "ovh:DeepSeek-V4.1-Flash-1017",
-    "kilo:nvidia/nemotron-3.5-lightning:free",
-    "ovh:Qwen3.5-397B-A17B",
-    "ovh:Qwen3.6-27B",
-    "ovh:qwen3.6-35b-a3b",
-    "ovh:nemotron3-nano-30b",
-    "ovh:Qwen3.5-9B",
-    "kilo:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-    "ovh:gemma-4-26b-a4b",
-)
-# FreeLLMAPI v0.16.88 maps xhigh to high. This provider explicitly rejects
-# high and selects xhigh when the parameter is omitted.
-NATIVE_MAX = {"ovh:Qwen3.8-27B": "xhigh"}
-POOL = PREFERRED + GATEWAY_HIGH + tuple(NATIVE_MAX)
 MAX_ATTEMPTS = 4
 MODELS = "/v1/models?execution_status=ready&provider_qualified=true"
 
@@ -59,7 +40,7 @@ def connect():
     return Client(base or DEFAULT_URL, key, session)
 
 
-def eligible(c, live, rows):
+def eligible(c, live, rows, feeds, history):
     result = {}
     for row in rows:
         platform, model = row.get("platform"), row.get("modelId")
@@ -67,34 +48,57 @@ def eligible(c, live, rows):
             continue
         name = platform + ":" + model
         meta = live.get(name)
-        if not meta or (c.pid and (name not in POOL or row.get("source") != "catalog")):
+        if not meta or not discovery.MODEL_ID.fullmatch(model) or not re.fullmatch(r"[a-z0-9_.-]+", platform):
+            continue
+        if c.pid and (name not in feeds or row.get("source") not in ("catalog", "user")
+                      or row.get("keyId") or row.get("endpointScope")):
             continue
         if (row.get("enabled") is not True or not row.get("keyCount") or row.get("retiredUpstream")
                 or row.get("source") == "custom" or row.get("effectiveModelId") not in (None, model)
-                or row.get("qualifiedModelId") not in (None, name)
-                or not re.fullmatch(r"[a-z0-9_.-]+:[A-Za-z0-9_.:/-]+", name)):
+                or row.get("qualifiedModelId") not in (None, name)):
             continue
         params = meta.get("supported_parameters") or []
         capability = row.get("reasoning") or {}
-        if not isinstance(capability, dict) or not isinstance(params, list) or "reasoning_effort" not in params:
+        if not isinstance(capability, dict) or not isinstance(params, list):
             continue
         if platform in ("mistral", "cohere", "cloudflare", "radeon"):
             continue
         if platform == "openrouter" and not model.endswith(":free"):
             continue
         declared = capability.get("efforts")
+        public = feeds.get(name, {}).get("levels", [])
         source = "dashboard"
-        if isinstance(declared, list):
+        outcome = history.get(name, ("untested", False))[0]
+        # Provider defaults are deliberately not represented as tunable settings.
+        manual = (platform == "aihorde" or outcome == "alias" or
+                  (platform == "kilo" and (model.startswith("~") or model.endswith("/free"))))
+        if isinstance(declared, list) and "reasoning_effort" in params:
             levels = [e for e in EFFORTS if e in declared]
-        elif c.pid and row.get("source") == "catalog" and name in GATEWAY_HIGH:
-            levels, source = ["high"], "gateway_request"
-        elif c.pid and row.get("source") == "catalog" and name in NATIVE_MAX:
-            levels, source = [NATIVE_MAX[name]], "provider_default"
+            if not levels or levels[-1] == "none":
+                continue
+        elif not c.pid:
+            continue
+        elif platform == "ovh" and model.casefold().startswith("qwen3.8-"):
+            # v0.16.88 normalizes xhigh to high. OVH declares xhigh the native
+            # default for this family and rejects an explicit high.
+            levels, source = ["xhigh"], "provider_default"
+        elif (platform == "aihorde" or "reasoning_effort" not in params or
+              (platform == "ovh" and re.search(r"(?i)llama|mistral|qwen.*-vl-|^olala-", model))):
+            levels, source, manual = [], "not_adjustable", True
+        elif public:
+            levels = [e for e in EFFORTS if e in public]
+            source = "provider_catalog"
+            if not levels or levels[-1] == "none":
+                levels, source, manual = [], "not_adjustable", True
         else:
-            continue
-        if not levels or levels[-1] == "none":
-            continue
-        item = {"model": name, "efforts": levels, "highest": levels[-1], "effort_source": source}
+            levels, source = ["high"], "gateway_request"
+        item = {"model": name, "efforts": levels, "highest": levels[-1] if levels else None,
+                "effort_source": source, "automatic": not manual}
+        if c.pid:
+            item["last_gateway_outcome"] = outcome
+            if public:
+                item["provider_max"] = next((e for e in ("max", "xhigh", "high", "medium", "low")
+                                             if e in public), None)
         budget = (capability.get("thinkingBudget") or {}).get("max")
         if type(budget) is int and budget > 0:
             item["thinking_budget_max"] = budget
@@ -102,52 +106,97 @@ def eligible(c, live, rows):
             continue
         result[name] = item
     return sorted(result.values(), key=lambda r: (
-        -(EFFORTS + ("xhigh",)).index(r["highest"]),
-        r["effort_source"] == "gateway_request",
-        POOL.index(r["model"]) if r["model"] in POOL else len(POOL)))
+        not r["automatic"], -((None,) + EFFORTS + ("xhigh",)).index(r["highest"]),
+        r.get("last_gateway_outcome", "success") != "success",
+        r.get("provider_max") in ("xhigh", "max"),
+        r["effort_source"] == "gateway_request"))
 
 
-def catalog(c):
-    deadline = time.monotonic() + (25 if c.pid else 0)
+def catalog(c, *, sync=False, target=None):
+    deadline = time.monotonic() + (22 if c.pid else 0)
     while True:
         check_cancelled()
         models = c.call(MODELS, c.key)[0]["data"]
         live = {m["id"]: m for m in models if m.get("available") is True
                 and m.get("execution_status") == "ready" and ":" in m.get("id", "")}
-        states, excluded = {}, []
-        if c.pid:
-            excluded = sorted(name for name in live if name not in POOL and
-                              name.startswith(("ovh:", "kilo:", "aihorde:")))
-            live = {name: m for name, m in live.items() if name in POOL}
-            if len(live) != len(POOL):
-                all_rows = c.call("/v1/models?provider_qualified=true", c.key)[0]["data"]
-                states = {m["id"]: m.get("execution_status") for m in all_rows
-                          if m.get("id") in POOL and m["id"] not in live}
-        if live or states or time.monotonic() >= deadline:
+        rows = c.call("/api/fallback", c.session)[0] if c.session else []
+        if not c.pid or live or time.monotonic() >= deadline:
             break
-        time.sleep(1.5)
-    rows = c.call("/api/fallback", c.session)[0] if c.session else []
-    choices = eligible(c, live, rows)
-    return live, choices, states, excluded
+        time.sleep(1)
+    states, feeds, history, failed = {}, {}, {}, []
+    pending, added, rejected, excluded = {}, [], [], []
+    if c.pid:
+        feeds, failed = discovery.discover(c)
+        history = discovery.recent(c)
+        existing = {r["platform"] + ":" + r["modelId"] for r in rows}
+        all_rows = c.call("/v1/models?provider_qualified=true", c.key)[0]["data"]
+        known = {m["id"]: m for m in all_rows}
+        pending = {k: v for k, v in feeds.items() if k not in existing and k not in known}
+        if pending and (sync or target in pending):
+            selected = sorted(pending)[:64] if sync else [target]
+            for name in selected:
+                check_cancelled()
+                if time.monotonic() > deadline + 20:
+                    break
+                try:
+                    discovery.register(c, name, pending[name])
+                    added.append(name)
+                except ApiError as exc:
+                    if exc.code != "HTTP_409":
+                        rejected.append(name)
+            # A concurrent window may have inserted the same route.
+            models = c.call(MODELS, c.key)[0]["data"]
+            live = {m["id"]: m for m in models if m.get("available") is True
+                    and m.get("execution_status") == "ready" and ":" in m.get("id", "")}
+            rows = c.call("/api/fallback", c.session)[0]
+            for row in rows:
+                pending.pop(row["platform"] + ":" + row["modelId"], None)
+        for name in feeds:
+            if name in pending:
+                continue
+            if name not in live:
+                states[name] = known.get(name, {}).get("execution_status") or "unavailable"
+            elif history.get(name, (None, False))[1]:
+                states[name] = history[name][0]
+        excluded = sorted(k for k in live if k not in feeds and k.split(":", 1)[0] in discovery.URLS)
+        live = {k: v for k, v in live.items() if k in feeds and k not in states}
+    choices = eligible(c, live, rows, feeds, history)
+    return {"models": choices, "unavailable": states, "pending": sorted(pending),
+            "added": added, "registration_failed": rejected, "catalog_errors": failed,
+            "other_ready_not_selectable": excluded,
+            "ready_without_verified_effort": sorted(set(live) - {r["model"] for r in choices}),
+            "ready_routes": len(live), "eligible_routes": len(choices),
+            "automatic_routes": sum(x["automatic"] for x in choices),
+            "other_ready_count": len(excluded), "dashboard": bool(c.session),
+            "default_effort": "max"}
 
 
 def status():
     c = connect()
-    live, choices, states, excluded = catalog(c)
-    return {"connected": True, "mode": "managed" if c.pid else "external",
-            "ready_routes": len(live), "eligible_routes": len(choices),
-            "other_ready_count": len(excluded), "auto_failover": bool(c.pid), "unavailable": states, "dashboard": bool(c.session),
-            "default_effort": "max", "default_route": choices[0] if choices else None,
-            "can_ask": bool(choices), "version": VERSION}
+    info = catalog(c)
+    routes = info.pop("models")
+    for field in ("other_ready_not_selectable", "ready_without_verified_effort", "added", "registration_failed"):
+        info.pop(field)
+    default = next((r for r in routes if r["automatic"]), None)
+    return {**info, "connected": True, "mode": "managed" if c.pid else "external",
+            "auto_failover": bool(c.pid), "default_route": default,
+            "can_ask": default is not None, "version": VERSION}
 
 
 def list_models(include_other=False):
+    info = catalog(connect())
+    if include_other is not True:
+        info["other_ready_not_selectable"] = []
+    return info
+
+
+def sync_models():
     c = connect()
-    live, choices, states, excluded = catalog(c)
-    return {"models": choices, "other_ready_count": len(excluded),
-            "other_ready_not_selectable": excluded if include_other is True else [], "unavailable": states, "ready_without_verified_effort": sorted(
-        set(live) - {r["model"] for r in choices}),
-        "dashboard": bool(c.session), "default_effort": "max"}
+    if not c.pid:
+        raise ApiError("EXTERNAL_GATEWAY", "Only dedicated managed gateways support adding routes.")
+    info = catalog(c, sync=True)
+    return {k: info[k] for k in ("added", "registration_failed", "pending", "catalog_errors",
+                                  "eligible_routes", "automatic_routes")}
 
 
 def ask(prompt, model="auto", effort="max", max_output_tokens=None, allow_fallback=None):
@@ -165,8 +214,10 @@ def ask(prompt, model="auto", effort="max", max_output_tokens=None, allow_fallba
     limited = []
     deadline = time.monotonic() + 145
     while True:
-        _, choices, states, _ = catalog(c)
+        snapshot = catalog(c, sync=bool(c.pid and not limited and model == "auto"), target=model)
+        choices, states = snapshot["models"], snapshot["unavailable"]
         available = [r for r in choices if r["model"] not in limited
+                     and (r["automatic"] or r["model"] == model)
                      and (effort == "max" or effort in r["efforts"])]
         row = next((r for r in available if r["model"] == model), None)
         if row is None and (model == "auto" or (switch and (limited or states.get(model) == "exhausted"))):
@@ -204,7 +255,7 @@ def send(c, row, prompt, effort, max_output_tokens, timeout):
     level = row["highest"] if effort == "max" else effort
     payload = {"model": selected, "messages": [{"role": "user", "content": prompt}],
                "stream": False}
-    if row["effort_source"] != "provider_default":
+    if level and row["effort_source"] != "provider_default":
         payload["reasoning_effort"] = level
     if level == row["highest"] and "thinking_budget_max" in row:
         payload["reasoning"] = {"max_tokens": row["thinking_budget_max"]}
@@ -235,12 +286,12 @@ def send(c, row, prompt, effort, max_output_tokens, timeout):
             answer = answer.replace(secret, "[redacted]")
     return {"answer": answer, "model": selected, "route": route,
             "requested_effort": payload.get("reasoning_effort"), "selected_effort": level,
-            "effort_source": row["effort_source"],
+            "effort_source": row["effort_source"], "provider_max": row.get("provider_max"),
             "requested_budget": payload.get("reasoning", {}).get("max_tokens"), "usage": tokens,
             "truncated": first.get("finish_reason") == "length"}
 
 
-HANDLERS = {"status": status, "list_models": list_models, "ask": ask}
+HANDLERS = {"status": status, "list_models": list_models, "sync_models": sync_models, "ask": ask}
 
 
 def tool(name, description, properties=None, required=()):
@@ -251,9 +302,10 @@ def tool(name, description, properties=None, required=()):
 
 TOOLS = [
     tool("status", "Check FreeLLMAPI and resolve the default route. No inference."),
-    tool("list_models", "Show selectable models and how each effort is chosen. No inference.",
+    tool("list_models", "Refresh gateway and public catalogs. Named-only routes have automatic=false. No inference.",
          {"include_other": {"type": "boolean", "default": False,
                             "description": "Also list excluded managed routes for diagnostics only."}}),
+    tool("sync_models", "Register newly discovered free routes on the managed gateway only. No prompts."),
     tool("ask", "Ask at max by default. Managed auto requests can switch models after HTTP 429.",
          {"prompt": {"type": "string", "minLength": 1, "maxLength": 100000},
           "model": {"type": "string", "default": "auto", "description": "auto or exact list_models ID"},

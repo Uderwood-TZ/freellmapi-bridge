@@ -184,6 +184,13 @@ class BridgeTests(unittest.TestCase):
             sys.path.pop(0)
         c = server.Client("http://127.0.0.1:" + str(self.router.server_port),
                           self.router.api_key, self.router.session, pid=123)
+        def feeds(client):
+            return ({m["id"]: {} for m in self.router.models
+                     if "not-free" not in m["id"]}, [])
+
+        lookup = patch.object(server.discovery, "discover", side_effect=feeds)
+        lookup.start()
+        self.addCleanup(lookup.stop)
         replacement = patch.object(server, "connect", return_value=c)
         replacement.start()
         self.addCleanup(replacement.stop)
@@ -198,7 +205,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_429_refresh_and_switch_to_free_provider(self):
         bridge = self.managed()
-        alt = bridge.GATEWAY_HIGH[0]
+        alt = "kilo:future/model:free"
         self.add_route(alt)
         self.router.rejections = {LARGE: 429}
         reply = bridge.ask("hello")
@@ -237,9 +244,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_all_limited_stop_at_four_distinct_models(self):
         bridge = self.managed()
-        for model in bridge.GATEWAY_HIGH:
-            self.add_route(model)
-        self.router.rejections = dict.fromkeys(bridge.POOL, 429)
+        for n in range(6):
+            self.add_route("kilo:future/model-" + str(n) + ":free")
+        self.router.rejections = {m["id"]: 429 for m in self.router.models}
         with self.assertRaises(bridge.ApiError) as error:
             bridge.ask("limited")
         self.assertEqual(error.exception.code, "RATE_LIMIT")
@@ -253,7 +260,10 @@ class BridgeTests(unittest.TestCase):
         self.add_route("aihorde:community")
         result = bridge.list_models(include_other=True)
         self.assertCountEqual(result["other_ready_not_selectable"],
-                              ["kilo:test/not-free", "aihorde:community"])
+                              ["kilo:test/not-free"])
+        community = next(m for m in result["models"] if m["model"] == "aihorde:community")
+        self.assertFalse(community["automatic"])
+        self.assertEqual(community["effort_source"], "not_adjustable")
         out = bridge.ask("native", model="ovh:Qwen3.8-27B")
         self.assertIsNone(out["requested_effort"])
         self.assertEqual(out["selected_effort"], "xhigh")
@@ -261,6 +271,86 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(bridge.ApiError):
             bridge.ask("reject", model="kilo:test/not-free")
         self.assertEqual(len(self.posts()), 1)
+
+    def test_live_arrival_and_disappearance(self):
+        bridge = self.managed()
+        name = "kilo:future/newest:free"
+        self.assertNotIn(name, str(bridge.list_models()))
+        self.add_route(name)
+        self.assertIn(name, str(bridge.list_models()))
+        self.router.models.pop()
+        self.assertNotIn(name, str(bridge.list_models()))
+        self.assertEqual(self.posts(), [])
+
+    def test_zero_prices_active_workers_and_specialists(self):
+        bridge = self.managed()
+        parse = bridge.discovery.parse
+        item = {"id": "new/latest:free", "pricing": {"prompt": "0", "completion": 0},
+                "architecture": {"output_modalities": ["text"]}}
+        self.assertIn("kilo:new/latest:free", parse("kilo", [item]))
+        for pricing in ({}, {"prompt": "0"}, {"prompt": "0", "completion": ".01"},
+                        {**item["pricing"], "request": "1"}, {**item["pricing"], "prompt": "NaN"}):
+            self.assertFalse(parse("kilo", [dict(item, pricing=pricing)]))
+        self.assertFalse(parse("kilo", [dict(item, architecture={"output_modalities": ["audio"]})]))
+        self.assertFalse(parse("ovh", [{"id": "guard", "max_completion_tokens": 100}]))
+        self.assertFalse(parse("ovh", [{"id": "text-to-image", "max_completion_tokens": 0}]))
+        self.assertFalse(parse("aihorde", [{"id": "queue", "x_horde": {"workers": 0}}]))
+        self.assertIn("aihorde:live", parse("aihorde", [{"id": "live", "x_horde": {"workers": 3}}]))
+
+    def test_mixed_keys_block_managed_routes(self):
+        bridge = self.managed()
+        anon = {"platform": "ovh", "keyless": True, "enabled": True}
+        self.assertEqual(bridge.discovery.anonymous([anon]), {"ovh"})
+        self.assertFalse(bridge.discovery.anonymous([anon, dict(anon, keyless=False)]))
+        self.assertFalse(bridge.discovery.anonymous([dict(anon, baseUrl="override")]))
+
+    def test_no_automatic_community_fallback(self):
+        bridge = self.managed()
+        self.add_route("aihorde:community")
+        self.router.rejections = {LARGE: 429, SMALL: 429}
+        with self.assertRaises(bridge.ApiError):
+            bridge.ask("stay private")
+        self.assertEqual(len(self.posts()), 2)
+        result = bridge.ask("chosen", model="aihorde:community")
+        self.assertIsNone(result["requested_effort"])
+        self.assertNotIn("reasoning_effort", self.posts()[-1])
+
+    def test_pending_routes_are_registered_only_once(self):
+        from unittest.mock import patch
+        bridge = self.managed()
+        name = "kilo:future-route:free"
+        with patch.object(bridge.discovery, "discover", return_value=({name: {}}, [])), \
+                patch.object(bridge.discovery, "register",
+                             side_effect=lambda c, n, info: self.add_route(n)) as register:
+            self.assertEqual(bridge.list_models()["pending"], [name])
+            register.assert_not_called()
+            result = bridge.ask("automatic")
+            self.assertEqual(result["model"], name)
+            self.assertEqual(bridge.sync_models()["added"], [])
+            register.assert_called_once()
+
+    def test_sync_rejects_external_config(self):
+        self.call("sync_models", {}, error=True)
+        self.assertEqual(self.posts(), [])
+
+    def test_missing_provider_does_not_mask_other_routes(self):
+        from unittest.mock import patch
+        bridge = self.managed()
+        with patch.object(bridge.discovery, "discover", return_value=({SMALL: {}}, ["kilo"])):
+            info = bridge.list_models()
+            self.assertEqual(info["catalog_errors"], ["kilo"])
+            self.assertEqual([entry["model"] for entry in info["models"]], [SMALL])
+
+    def test_provider_effort_capped_at_wire_limit(self):
+        from unittest.mock import patch
+        bridge = self.managed()
+        name = "kilo:new:free"
+        self.add_route(name)
+        with patch.object(bridge.discovery, "discover",
+                          return_value=({name: {"levels": ["low", "high", "max"]}}, [])):
+            result = bridge.ask("auto")
+            self.assertEqual(result["requested_effort"], "high")
+            self.assertEqual(result["provider_max"], "max")
 
     def test_status_and_live_model_list_do_not_run_inference(self):
         self.call("status")
